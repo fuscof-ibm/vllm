@@ -201,6 +201,20 @@ def test_adaptive_verified_budget_logging():
     assert "Verified: 3 tokens" in messages[0]
 
 
+def test_logging_skips_stats_without_drafts():
+    """A confidence snapshot can arrive in a step without drafts; logging it
+    alone would divide by zero drafts."""
+    stats = SpecDecodingStats.new(num_spec_tokens=2)
+    stats.confidence_stats = _confidence_stats(2)
+
+    spec_logging = SpecDecodingLogging()
+    spec_logging.observe(stats)
+    messages: list[str] = []
+    spec_logging.log(log_fn=lambda fmt, *args: messages.append(fmt % args))
+
+    assert messages == []
+
+
 def test_iteration_stats_repr():
     iteration_stats = IterationStats()
     assert repr(iteration_stats).startswith("IterationStats(")
