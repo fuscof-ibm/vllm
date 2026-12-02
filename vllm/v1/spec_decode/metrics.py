@@ -120,6 +120,9 @@ class SpecDecodingLogging:
         self.last_log_time = time.monotonic()
 
     def observe(self, spec_decoding_stats: SpecDecodingStats):
+        # Stats that only carry a confidence snapshot have nothing to log.
+        if spec_decoding_stats.num_drafts == 0:
+            return
         self.num_drafts.append(spec_decoding_stats.num_drafts)
         self.num_draft_tokens.append(spec_decoding_stats.num_draft_tokens)
         self.num_verified_tokens.append(spec_decoding_stats.num_verified_tokens)
