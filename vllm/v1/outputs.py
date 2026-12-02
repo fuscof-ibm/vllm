@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.metrics.stats import SchedulerIterationDetails
+    from vllm.v1.spec_decode.metrics import ConfidenceStats
 else:
     AuxRequestOutput = object
     KVChecksumRecord = object
@@ -32,6 +33,7 @@ else:
     KVConnectorWorkerMetadata = object
     KVConnectorKVEvents = object
     SchedulerIterationDetails = object
+    ConfidenceStats = object
     ECConnectorWorkerMetadata = object
 
 
@@ -351,6 +353,10 @@ class ModelRunnerOutput:
     # Drafted tokens per request that went into the target forward pass, in
     # req_ids order.
     num_verified_tokens_per_req: list[int] | None = None
+
+    # Adaptive verification confidences graded since the previous snapshot.
+    # None in steps that carry no snapshot.
+    confidence_stats: ConfidenceStats | None = None
 
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
     aux_dropped_objects: list[str] | None = None

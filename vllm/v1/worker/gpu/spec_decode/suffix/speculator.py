@@ -618,6 +618,14 @@ class SuffixSpeculator(BaseSpeculator):
         self.num_steps = 0
         self.new_slots.clear()
 
+    @property
+    def confidence_source(self) -> str:
+        return "suffix"
+
+    def num_valid_draft_tokens(self) -> torch.Tensor | None:
+        # Slots past a request's real drafts hold filler tokens.
+        return self.last_valid
+
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         del cudagraph_mode
 
