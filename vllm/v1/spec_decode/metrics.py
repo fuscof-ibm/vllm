@@ -14,6 +14,34 @@ from vllm.v1.metrics.utils import create_metric_per_engine
 
 logger = init_logger(__name__)
 
+# Confidence buckets of width 1 / NUM_CONFIDENCE_BUCKETS for reliability curves.
+NUM_CONFIDENCE_BUCKETS = 10
+
+
+@dataclass(slots=True)
+class ConfidenceStats:
+    """Adaptive verification confidences graded against the target's verdicts.
+
+    A draft slot is labeled when it was verified and every earlier draft of its
+    request was accepted; its label is whether it was accepted. All fields are
+    sums over labeled slots since the previous snapshot, indexed by draft
+    position unless noted.
+    """
+
+    source: str
+    labeled: list[float]
+    # Σ c, Σ label, Σ c(1 - c) and Σ Bernoulli log-loss of the confidence c.
+    predicted: list[float]
+    accepted: list[float]
+    variance: list[float]
+    log_loss: list[float]
+    # Σ survival probability over all verified slots: the accepted draft tokens
+    # adaptive verification expected.
+    predicted_accepted_tokens: float
+    # Indexed by confidence bucket, pooled over positions.
+    bucket_labeled: list[float]
+    bucket_accepted: list[float]
+
 
 @dataclass(slots=True)
 class SpecDecodingStats:
@@ -32,6 +60,10 @@ class SpecDecodingStats:
     num_accepted_tokens_per_pos: list[int] = field(default_factory=list)
     num_draft_tokens_per_pos: list[int] = field(default_factory=list)
     num_verified_tokens_per_pos: list[int] = field(default_factory=list)
+    # Verified drafts whose earlier drafts were all accepted, i.e. the drafts
+    # rejection sampling reached.
+    num_reached_tokens_per_pos: list[int] = field(default_factory=list)
+    confidence_stats: ConfidenceStats | None = None
 
     @classmethod
     def new(cls, num_spec_tokens: int) -> "SpecDecodingStats":
@@ -40,6 +72,7 @@ class SpecDecodingStats:
             num_accepted_tokens_per_pos=[0] * num_spec_tokens,
             num_draft_tokens_per_pos=[0] * num_spec_tokens,
             num_verified_tokens_per_pos=[0] * num_spec_tokens,
+            num_reached_tokens_per_pos=[0] * num_spec_tokens,
         )
 
     def observe_draft_stats_per_req(
@@ -59,6 +92,8 @@ class SpecDecodingStats:
             self.num_accepted_tokens_per_pos[i] += 1
         for i in range(num_draft_tokens):
             self.num_draft_tokens_per_pos[i] += 1
+        for i in range(min(num_accepted_tokens + 1, num_verified_tokens)):
+            self.num_reached_tokens_per_pos[i] += 1
 
 
 class SpecDecodingLogging:
@@ -279,30 +314,54 @@ class SpecDecodingProm:
         self.counter_spec_decode_num_verified_tokens_per_pos: dict[
             int, list[prometheus_client.Counter]
         ] = {}
+        self.counter_spec_decode_num_draft_tokens_per_pos: dict[
+            int, list[prometheus_client.Counter]
+        ] = {}
+        self.counter_spec_decode_num_reached_tokens_per_pos: dict[
+            int, list[prometheus_client.Counter]
+        ] = {}
+        self._confidence_counters: dict[str, prometheus_client.Counter] = {}
+        self._confidence_children: dict[tuple[int, str], dict[str, list]] = {}
         if not is_diffusion:
             assert speculative_config is not None
             num_spec_tokens = speculative_config.num_speculative_tokens
             pos_labelnames = labelnames + ["position"]
-            accepted_counter = self._counter_cls(
-                name="vllm:spec_decode_num_accepted_tokens_per_pos",
-                documentation="Accepted tokens per draft position.",
-                labelnames=pos_labelnames,
-            )
-            verified_counter = self._counter_cls(
-                name="vllm:spec_decode_num_verified_tokens_per_pos",
-                documentation="Verified draft tokens per draft position.",
-                labelnames=pos_labelnames,
-            )
-            self.counter_spec_decode_num_accepted_tokens_per_pos = (
-                create_metric_per_engine_and_pos(
-                    accepted_counter, per_engine_labelvalues, num_spec_tokens
+
+            def per_pos_counter(name: str, doc: str):
+                counter = self._counter_cls(
+                    name=name, documentation=doc, labelnames=pos_labelnames
                 )
-            )
-            self.counter_spec_decode_num_verified_tokens_per_pos = (
-                create_metric_per_engine_and_pos(
-                    verified_counter, per_engine_labelvalues, num_spec_tokens
+                return create_metric_per_engine_and_pos(
+                    counter, per_engine_labelvalues, num_spec_tokens
                 )
+
+            self.counter_spec_decode_num_accepted_tokens_per_pos = per_pos_counter(
+                "vllm:spec_decode_num_accepted_tokens_per_pos",
+                "Accepted tokens per draft position.",
             )
+            self.counter_spec_decode_num_verified_tokens_per_pos = per_pos_counter(
+                "vllm:spec_decode_num_verified_tokens_per_pos",
+                "Verified draft tokens per draft position.",
+            )
+            self.counter_spec_decode_num_draft_tokens_per_pos = per_pos_counter(
+                "vllm:spec_decode_num_draft_tokens_per_pos",
+                "Draft tokens per draft position.",
+            )
+            self.counter_spec_decode_num_reached_tokens_per_pos = per_pos_counter(
+                "vllm:spec_decode_num_reached_tokens_per_pos",
+                "Verified draft tokens per draft position whose earlier drafts "
+                "were all accepted.",
+            )
+            if speculative_config.enable_adaptive_verification:
+                self._per_engine_labelvalues = per_engine_labelvalues
+                self._confidence_counters = {
+                    field_name: self._counter_cls(
+                        name=f"vllm:spec_decode_{metric}",
+                        documentation=doc,
+                        labelnames=labelnames + ["source", *extra],
+                    )
+                    for field_name, metric, doc, extra in _CONFIDENCE_COUNTER_SPECS
+                }
 
     def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):
         if not self.spec_decoding_enabled:
@@ -328,6 +387,111 @@ class SpecDecodingProm:
             self.counter_spec_decode_num_accepted_tokens_per_pos.get(engine_idx, [])
         ):
             counter.inc(spec_decoding_stats.num_accepted_tokens_per_pos[pos])
+        for pos, counter in enumerate(
+            self.counter_spec_decode_num_draft_tokens_per_pos.get(engine_idx, [])
+        ):
+            counter.inc(spec_decoding_stats.num_draft_tokens_per_pos[pos])
+        for pos, counter in enumerate(
+            self.counter_spec_decode_num_reached_tokens_per_pos.get(engine_idx, [])
+        ):
+            counter.inc(spec_decoding_stats.num_reached_tokens_per_pos[pos])
+        if spec_decoding_stats.confidence_stats is not None:
+            self._observe_confidence(spec_decoding_stats.confidence_stats, engine_idx)
+
+    def _observe_confidence(self, stats: ConfidenceStats, engine_idx: int) -> None:
+        if not self._confidence_counters:
+            return
+        # The source is only known once the worker reports it.
+        key = (engine_idx, stats.source)
+        children = self._confidence_children.get(key)
+        if children is None:
+            labelvalues = [*self._per_engine_labelvalues[engine_idx], stats.source]
+            children = {}
+            for field_name, _, _, extra in _CONFIDENCE_COUNTER_SPECS:
+                counter = self._confidence_counters[field_name]
+                values = getattr(stats, field_name)
+                if not extra:
+                    children[field_name] = [counter.labels(*labelvalues)]
+                elif extra == ["position"]:
+                    children[field_name] = [
+                        counter.labels(*labelvalues, str(pos))
+                        for pos in range(len(values))
+                    ]
+                else:
+                    children[field_name] = [
+                        counter.labels(*labelvalues, _bucket_label(b))
+                        for b in range(len(values))
+                    ]
+            self._confidence_children[key] = children
+        for field_name, counters in children.items():
+            values = getattr(stats, field_name)
+            if not isinstance(values, list):
+                values = [values]
+            for counter, value in zip(counters, values, strict=True):
+                counter.inc(value)
+
+
+# (ConfidenceStats field, metric name suffix, documentation, extra labels)
+_CONFIDENCE_COUNTER_SPECS: list[tuple[str, str, str, list[str]]] = [
+    (
+        "labeled",
+        "confidence_labeled",
+        (
+            "Verified draft tokens whose earlier drafts were all accepted, which "
+            "grade the adaptive verification confidence."
+        ),
+        ["position"],
+    ),
+    (
+        "predicted",
+        "confidence_predicted",
+        "Sum of confidences over labeled draft tokens.",
+        ["position"],
+    ),
+    (
+        "accepted",
+        "confidence_accepted",
+        "Accepted labeled draft tokens.",
+        ["position"],
+    ),
+    (
+        "variance",
+        "confidence_variance",
+        "Sum of c * (1 - c) over labeled draft tokens with confidence c.",
+        ["position"],
+    ),
+    (
+        "log_loss",
+        "confidence_log_loss",
+        "Sum of the Bernoulli log-loss of the confidence over labeled draft tokens.",
+        ["position"],
+    ),
+    (
+        "predicted_accepted_tokens",
+        "adaptive_predicted_accepted_tokens",
+        (
+            "Accepted draft tokens expected by adaptive verification: the sum of "
+            "survival probabilities over verified draft tokens."
+        ),
+        [],
+    ),
+    (
+        "bucket_labeled",
+        "confidence_bucket_labeled",
+        "Labeled draft tokens per confidence bucket (lower bucket edge).",
+        ["bucket"],
+    ),
+    (
+        "bucket_accepted",
+        "confidence_bucket_accepted",
+        "Accepted labeled draft tokens per confidence bucket (lower bucket edge).",
+        ["bucket"],
+    ),
+]
+
+
+def _bucket_label(bucket: int) -> str:
+    return f"{bucket / NUM_CONFIDENCE_BUCKETS:.1f}"
 
 
 def create_metric_per_engine_and_pos(

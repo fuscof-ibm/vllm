@@ -188,6 +188,12 @@ class DSparkSpeculator(DFlashSpeculator):
         # A model's own sample_sequential kernels write the full-size cache.
         return not hasattr(self.model, "sample_sequential")
 
+    @property
+    def confidence_source(self) -> str:
+        if self.use_confidence_head:
+            return "confidence_head"
+        return super().confidence_source
+
     def _sample_logits(
         self,
         logits: torch.Tensor,

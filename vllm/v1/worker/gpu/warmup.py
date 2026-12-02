@@ -562,6 +562,7 @@ def warmup_kernels(
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
+        adaptive_verification.reset_confidence_stats()
     acceptance_estimator = getattr(
         model_runner.speculator, "acceptance_estimator", None
     )

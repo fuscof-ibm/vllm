@@ -2357,6 +2357,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
         )
+        if self.adaptive_verification is not None:
+            assert self.speculator is not None
+            model_runner_output.confidence_stats = (
+                self.adaptive_verification.take_confidence_stats(
+                    self.speculator.confidence_source
+                )
+            )
         pending_aux_output = None
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
@@ -2416,6 +2423,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.speculator is not None:
             assert self.sampler is not None
+            if self.adaptive_verification is not None:
+                self.adaptive_verification.grade_confidences(
+                    input_batch.idx_mapping,
+                    num_sampled,
+                    num_rejected,
+                    self.speculator.num_valid_draft_tokens(),
+                )
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler

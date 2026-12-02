@@ -521,3 +521,110 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def reference_confidence_grades(
+    confidences: np.ndarray,
+    num_accepted: np.ndarray,
+    num_verified: np.ndarray,
+    num_buckets: int,
+) -> dict[str, np.ndarray]:
+    """Grade each slot by definition: a slot is labeled when it was verified
+    and every earlier draft was accepted."""
+    num_steps = confidences.shape[1]
+    grades = {
+        name: np.zeros(num_steps)
+        for name in ("labeled", "predicted", "accepted", "variance", "log_loss")
+    }
+    grades["predicted_accepted_tokens"] = np.zeros(1)
+    grades["bucket_labeled"] = np.zeros(num_buckets)
+    grades["bucket_accepted"] = np.zeros(num_buckets)
+    for row, accepted, verified in zip(confidences, num_accepted, num_verified):
+        survival = np.cumprod(row)
+        for pos in range(num_steps):
+            if pos >= verified:
+                break
+            grades["predicted_accepted_tokens"] += survival[pos]
+            if pos > accepted:
+                continue
+            conf, label = row[pos], float(pos < accepted)
+            clamped = np.clip(conf, 1e-6, 1 - 1e-6)
+            # The kernel buckets in fp32; match its rounding at bucket edges.
+            bucket = int(np.float32(conf) * np.float32(num_buckets))
+            bucket = min(bucket, num_buckets - 1)
+            grades["labeled"][pos] += 1
+            grades["predicted"][pos] += conf
+            grades["accepted"][pos] += label
+            grades["variance"][pos] += conf * (1 - conf)
+            grades["log_loss"][pos] -= label * np.log(clamped) + (1 - label) * np.log(
+                1 - clamped
+            )
+            grades["bucket_labeled"][bucket] += 1
+            grades["bucket_accepted"][bucket] += label
+    return grades
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("use_valid_counts", [False, True])
+def test_confidence_grades_match_labeling_rule(monkeypatch, use_valid_counts):
+    """Confidence grading counts exactly the accepted drafts and the first
+    rejection among verified (and, for padded drafters, real) drafts."""
+    monkeypatch.setattr(adaptive_module, "_GRADE_SNAPSHOT_INTERVAL", 2)
+    num_reqs, num_steps, max_num_reqs = 300, 4, 512
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    req_states = SimpleNamespace(
+        device=torch.device("cuda"),
+        num_speculative_steps=num_steps,
+        max_num_reqs=max_num_reqs,
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,  # type: ignore[arg-type]
+        torch.zeros(max_num_reqs + 1, dtype=torch.int32, device="cuda"),
+        num_bonus_tokens=1,
+        max_total_logits=1 << 20,
+    )
+    manager._confidence_probs.copy_(
+        torch.rand(max_num_reqs, num_steps, device="cuda", generator=gen)
+    )
+    idx_mapping = torch.randperm(max_num_reqs, device="cuda", generator=gen)[:num_reqs]
+    num_verified = torch.randint(
+        0, num_steps + 1, (num_reqs,), dtype=torch.int32, device="cuda", generator=gen
+    )
+    num_accepted = (
+        torch.rand(num_reqs, device="cuda", generator=gen) * (num_verified + 1)
+    ).to(torch.int32)
+    num_sampled = torch.where(num_verified > 0, num_accepted + 1, 1).to(torch.int32)
+    num_rejected = num_verified - num_accepted
+    num_valid = None
+    if use_valid_counts:
+        num_valid = torch.randint(
+            0,
+            num_steps + 1,
+            (max_num_reqs,),
+            dtype=torch.int32,
+            device="cuda",
+            generator=gen,
+        )
+
+    # Grade twice so the snapshot covers two accumulated steps.
+    for _ in range(2):
+        manager.grade_confidences(idx_mapping, num_sampled, num_rejected, num_valid)
+    torch.accelerator.synchronize()
+    stats = manager.take_confidence_stats("estimator")
+    assert stats is not None and stats.source == "estimator"
+    assert manager.take_confidence_stats("estimator") is None
+
+    confidences = manager._confidence_probs[idx_mapping].cpu().double().numpy()
+    verified = num_verified.cpu().numpy()
+    if num_valid is not None:
+        verified = np.minimum(verified, num_valid[idx_mapping].cpu().numpy())
+    expected = reference_confidence_grades(
+        confidences,
+        num_accepted.cpu().numpy(),
+        verified,
+        len(stats.bucket_labeled),
+    )
+    for name, values in expected.items():
+        actual = getattr(stats, name)
+        actual = np.atleast_1d(actual)
+        np.testing.assert_allclose(actual, 2 * values, rtol=1e-4, err_msg=name)

@@ -17,6 +17,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.spec_decode.metrics import NUM_CONFIDENCE_BUCKETS, ConfidenceStats
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu.async_utils import StepTimingSample, new_d2h_stream, stream
 from vllm.v1.worker.gpu.attn_utils import (
@@ -160,6 +161,120 @@ def assign_draft_token_budget(
     )
 
 
+# Columns of the per-position confidence grading statistics, followed by the
+# labeled and then the accepted counts of each confidence bucket.
+_GRADE_COLUMNS = (
+    "labeled",
+    "predicted",
+    "accepted",
+    "variance",
+    "log_loss",
+    "predicted_accepted_tokens",
+)
+_GRADE_NUM_SCALARS = len(_GRADE_COLUMNS)
+# Steps between snapshots of the grading statistics to the host.
+_GRADE_SNAPSHOT_INTERVAL = 100
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
+def _grade_confidences_kernel(
+    # [num_steps, _GRADE_NUM_SCALARS + 2 * NUM_BUCKETS]
+    stats_ptr,
+    stats_stride,
+    # [max_num_reqs, num_steps]
+    confidence_probs_ptr,
+    confidence_probs_stride,
+    # [num_reqs]
+    idx_mapping_ptr,
+    num_sampled_ptr,
+    num_rejected_ptr,
+    # [max_num_reqs], or None
+    num_valid_ptr,
+    num_reqs,
+    NUM_BONUS_TOKENS: tl.constexpr,
+    NUM_STEPS: tl.constexpr,
+    NUM_SCALARS: tl.constexpr,
+    NUM_BUCKETS: tl.constexpr,
+    BUCKETS_PO2: tl.constexpr,
+    BLOCK_REQS: tl.constexpr,
+):
+    pos = tl.program_id(0)
+    buckets = tl.arange(0, BUCKETS_PO2)
+    labeled_sum = tl.zeros([BLOCK_REQS], tl.float32)
+    predicted_sum = tl.zeros([BLOCK_REQS], tl.float32)
+    accepted_sum = tl.zeros([BLOCK_REQS], tl.float32)
+    variance_sum = tl.zeros([BLOCK_REQS], tl.float32)
+    log_loss_sum = tl.zeros([BLOCK_REQS], tl.float32)
+    survival_sum = tl.zeros([BLOCK_REQS], tl.float32)
+    bucket_labeled = tl.zeros([BLOCK_REQS, BUCKETS_PO2], tl.float32)
+    bucket_accepted = tl.zeros([BLOCK_REQS, BUCKETS_PO2], tl.float32)
+    for start in range(0, num_reqs, BLOCK_REQS):
+        reqs = start + tl.arange(0, BLOCK_REQS)
+        mask = reqs < num_reqs
+        req_state_idx = tl.load(idx_mapping_ptr + reqs, mask=mask, other=0).to(tl.int64)
+        mask &= req_state_idx >= 0
+        num_sampled = tl.load(num_sampled_ptr + reqs, mask=mask, other=0)
+        num_accepted = tl.maximum(num_sampled - NUM_BONUS_TOKENS, 0)
+        num_verified = num_accepted + tl.load(
+            num_rejected_ptr + reqs, mask=mask, other=0
+        )
+        if num_valid_ptr is not None:
+            num_verified = tl.minimum(
+                num_verified, tl.load(num_valid_ptr + req_state_idx, mask=mask, other=0)
+            )
+
+        row = confidence_probs_ptr + req_state_idx * confidence_probs_stride
+        survival = tl.full([BLOCK_REQS], 1.0, tl.float32)
+        for step in tl.static_range(NUM_STEPS):
+            prob = tl.load(row + step, mask=mask & (step <= pos), other=1.0)
+            survival *= prob
+        conf = tl.load(row + pos, mask=mask, other=0.0)
+
+        # The accepted drafts and the first rejected one were graded.
+        verified = mask & (pos < num_verified)
+        labeled = verified & (pos <= num_accepted)
+        label = (pos < num_accepted).to(tl.float32)
+        clamped = tl.minimum(tl.maximum(conf, 1e-6), 1.0 - 1e-6)
+        log_loss = -(label * tl.log(clamped) + (1.0 - label) * tl.log(1.0 - clamped))
+
+        labeled_sum += labeled.to(tl.float32)
+        predicted_sum += tl.where(labeled, conf, 0.0)
+        accepted_sum += tl.where(labeled, label, 0.0)
+        variance_sum += tl.where(labeled, conf * (1.0 - conf), 0.0)
+        log_loss_sum += tl.where(labeled, log_loss, 0.0)
+        survival_sum += tl.where(verified, survival, 0.0)
+
+        bucket = tl.minimum((conf * NUM_BUCKETS).to(tl.int32), NUM_BUCKETS - 1)
+        in_bucket = (bucket[:, None] == buckets[None, :]) & labeled[:, None]
+        bucket_labeled += in_bucket.to(tl.float32)
+        bucket_accepted += tl.where(in_bucket, label[:, None], 0.0)
+
+    # One program per position owns its row, so plain read-modify-writes are
+    # safe. Columns follow the _GRADE_* layout.
+    out = stats_ptr + pos * stats_stride
+    tl.store(out + 0, tl.load(out + 0) + tl.sum(labeled_sum, axis=0))
+    tl.store(out + 1, tl.load(out + 1) + tl.sum(predicted_sum, axis=0))
+    tl.store(out + 2, tl.load(out + 2) + tl.sum(accepted_sum, axis=0))
+    tl.store(out + 3, tl.load(out + 3) + tl.sum(variance_sum, axis=0))
+    tl.store(out + 4, tl.load(out + 4) + tl.sum(log_loss_sum, axis=0))
+    tl.store(out + 5, tl.load(out + 5) + tl.sum(survival_sum, axis=0))
+    bucket_mask = buckets < NUM_BUCKETS
+    labeled_out = out + NUM_SCALARS + buckets
+    accepted_out = out + NUM_SCALARS + NUM_BUCKETS + buckets
+    tl.store(
+        labeled_out,
+        tl.load(labeled_out, mask=bucket_mask, other=0.0)
+        + tl.sum(bucket_labeled, axis=0),
+        mask=bucket_mask,
+    )
+    tl.store(
+        accepted_out,
+        tl.load(accepted_out, mask=bucket_mask, other=0.0)
+        + tl.sum(bucket_accepted, axis=0),
+        mask=bucket_mask,
+    )
+
+
 def build_cost_tables_from_curves(
     draft_curve: list[tuple[int, float]],
     verify_curve: list[tuple[int, float]],
@@ -295,6 +410,20 @@ class AdaptiveVerificationManager:
         for slot in self._stale_confidences:
             slot.np.fill(1.0)
 
+        # Confidences graded against the target's verdicts, accumulated on the
+        # GPU and snapshotted to the host every _GRADE_SNAPSHOT_INTERVAL steps.
+        grade_shape = (
+            self.num_speculative_steps,
+            _GRADE_NUM_SCALARS + 2 * NUM_CONFIDENCE_BUCKETS,
+        )
+        self._grade_stats = torch.zeros(grade_shape, dtype=torch.float32, device=device)
+        self._grade_stats_cpu = torch.empty(
+            grade_shape, dtype=torch.float32, pin_memory=True
+        )
+        self._grade_event = torch.Event(device=device)
+        self._grade_snapshot_pending = False
+        self._grade_steps = 0
+
     def warmup_budget_kernel(self) -> None:
         """JIT the draft-budget kernel so the first binding step doesn't compile."""
         capacities = self._batch_draft_capacity[:1].fill_(self.num_speculative_steps)
@@ -302,6 +431,76 @@ class AdaptiveVerificationManager:
         assign_draft_token_budget(
             self._confidence_probs, idx_mapping, capacities, 1, self._draft_survival
         )
+
+    def grade_confidences(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        num_valid_drafts: torch.Tensor | None = None,
+    ) -> None:
+        """Grade the confidences that ranked this step's drafts against the
+        target's verdicts. Must run before `record_confidences` overwrites them.
+
+        `num_valid_drafts`, indexed by request-state slot, excludes filler
+        drafts past each request's real ones.
+        """
+        _grade_confidences_kernel[(self.num_speculative_steps,)](
+            self._grade_stats,
+            self._grade_stats.stride(0),
+            self._confidence_probs,
+            self._confidence_probs.stride(0),
+            idx_mapping,
+            num_sampled,
+            num_rejected,
+            num_valid_drafts,
+            idx_mapping.shape[0],
+            NUM_BONUS_TOKENS=self.num_bonus_tokens,
+            NUM_STEPS=self.num_speculative_steps,
+            NUM_SCALARS=_GRADE_NUM_SCALARS,
+            NUM_BUCKETS=NUM_CONFIDENCE_BUCKETS,
+            BUCKETS_PO2=triton.next_power_of_2(NUM_CONFIDENCE_BUCKETS),
+            BLOCK_REQS=128,
+        )
+        self._grade_steps += 1
+        if self._grade_steps < _GRADE_SNAPSHOT_INTERVAL:
+            return
+        # Keep accumulating until the host has consumed the previous snapshot.
+        if self._grade_snapshot_pending:
+            return
+        self._grade_steps = 0
+        self._grade_stats_cpu.copy_(self._grade_stats, non_blocking=True)
+        self._grade_stats.zero_()
+        self._grade_event.record()
+        self._grade_snapshot_pending = True
+
+    def take_confidence_stats(self, source: str) -> ConfidenceStats | None:
+        """The latest grading snapshot once its copy has landed, without
+        blocking; None otherwise."""
+        if not self._grade_snapshot_pending or not self._grade_event.query():
+            return None
+        self._grade_snapshot_pending = False
+        stats = self._grade_stats_cpu.numpy().astype(np.float64)
+        scalars = stats[:, :_GRADE_NUM_SCALARS]
+        buckets = stats[:, _GRADE_NUM_SCALARS:].sum(axis=0)
+        per_pos = dict(zip(_GRADE_COLUMNS, scalars.T.tolist()))
+        return ConfidenceStats(
+            source=source,
+            labeled=per_pos["labeled"],
+            predicted=per_pos["predicted"],
+            accepted=per_pos["accepted"],
+            variance=per_pos["variance"],
+            log_loss=per_pos["log_loss"],
+            predicted_accepted_tokens=sum(per_pos["predicted_accepted_tokens"]),
+            bucket_labeled=buckets[:NUM_CONFIDENCE_BUCKETS].tolist(),
+            bucket_accepted=buckets[NUM_CONFIDENCE_BUCKETS:].tolist(),
+        )
+
+    def reset_confidence_stats(self) -> None:
+        """Drop grading statistics, e.g. those of warmup steps."""
+        self._grade_stats.zero_()
+        self._grade_steps = 0
+        self._grade_snapshot_pending = False
 
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)

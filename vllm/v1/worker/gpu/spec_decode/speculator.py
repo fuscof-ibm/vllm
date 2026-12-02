@@ -133,6 +133,17 @@ class BaseSpeculator(ABC):
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
 
+    @property
+    def confidence_source(self) -> str:
+        """What fills `draft_token_confidence_probs` for adaptive verification,
+        as labeled in its confidence metrics."""
+        return "other"
+
+    def num_valid_draft_tokens(self) -> torch.Tensor | None:
+        """Real drafts of the last proposal per request-state slot, for
+        speculators that pad drafts with filler tokens; None otherwise."""
+        return None
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot
         `req_index`, e.g. to reset per-slot state. No-op by default."""
@@ -352,6 +363,12 @@ class DraftModelSpeculator(BaseSpeculator):
         """Whether every draft logits write on this speculator's path honors
         DraftLogitsCache.row_mapping."""
         return False
+
+    @property
+    def confidence_source(self) -> str:
+        if self.acceptance_estimator is not None:
+            return "estimator"
+        return super().confidence_source
 
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.

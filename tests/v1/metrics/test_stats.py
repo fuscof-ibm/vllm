@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+
 import pytest
 from prometheus_client import CollectorRegistry
 
@@ -18,6 +20,8 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.spec_decode.metrics import (
+    NUM_CONFIDENCE_BUCKETS,
+    ConfidenceStats,
     SpecDecodingLogging,
     SpecDecodingProm,
     SpecDecodingStats,
@@ -67,6 +71,119 @@ def test_verified_counters_differ_from_proposals(
     for pos, expected in enumerate(expected_per_pos):
         labels = {"engine": "0", "position": str(pos)}
         assert registry.get_sample_value(per_pos_name, labels) == expected
+
+
+@pytest.mark.parametrize(
+    "num_verified, num_accepted, expected_reached",
+    [
+        # A rejection mid-draft: drafts after it are verified, not reached.
+        (4, 1, [1, 1, 0, 0]),
+        # Trimmed and fully accepted: trimmed drafts are never reached.
+        (2, 2, [1, 1, 0, 0]),
+        # Trimmed and rejected at the first draft.
+        (3, 0, [1, 0, 0, 0]),
+        (4, 4, [1, 1, 1, 1]),
+    ],
+)
+def test_reached_counts_stop_at_first_rejection_or_trim(
+    num_verified, num_accepted, expected_reached
+):
+    """Only drafts whose earlier drafts were all accepted grade a conditional
+    acceptance confidence, so the reached count is that prefix."""
+    stats = SpecDecodingStats.new(num_spec_tokens=4)
+    stats.observe_draft_stats_per_req(
+        num_draft_tokens=4,
+        num_accepted_tokens=num_accepted,
+        num_verified_tokens=num_verified,
+    )
+    assert stats.num_reached_tokens_per_pos == expected_reached
+
+
+def _adaptive_prom(registry: CollectorRegistry, num_spec_tokens: int):
+    config = SimpleNamespace(
+        num_speculative_tokens=num_spec_tokens, enable_adaptive_verification=True
+    )
+    return SpecDecodingProm(
+        speculative_config=config,  # type: ignore[arg-type]
+        registry=registry,
+        labelnames=["engine"],
+        per_engine_labelvalues={0: ["0"]},
+    )
+
+
+def _confidence_stats(num_spec_tokens: int, scale: float = 1.0) -> ConfidenceStats:
+    per_pos = [scale * (pos + 1) for pos in range(num_spec_tokens)]
+    buckets = [scale * b for b in range(NUM_CONFIDENCE_BUCKETS)]
+    return ConfidenceStats(
+        source="estimator",
+        labeled=per_pos,
+        predicted=per_pos,
+        accepted=per_pos,
+        variance=per_pos,
+        log_loss=per_pos,
+        predicted_accepted_tokens=7.0 * scale,
+        bucket_labeled=buckets,
+        bucket_accepted=buckets,
+    )
+
+
+def test_confidence_stats_accumulate_into_source_labeled_counters():
+    registry = CollectorRegistry()
+    prom = _adaptive_prom(registry, num_spec_tokens=3)
+    for scale in (1.0, 2.0):
+        stats = SpecDecodingStats.new(num_spec_tokens=3)
+        stats.observe_draft_stats_per_req(
+            num_draft_tokens=3, num_accepted_tokens=1, num_verified_tokens=2
+        )
+        stats.confidence_stats = _confidence_stats(3, scale)
+        prom.observe(stats)
+
+    def value(name: str, **labels: str) -> float | None:
+        return registry.get_sample_value(name, {"engine": "0", **labels})
+
+    for pos in range(3):
+        assert value(
+            "vllm:spec_decode_confidence_predicted_total",
+            source="estimator",
+            position=str(pos),
+        ) == 3.0 * (pos + 1)
+        assert (
+            value("vllm:spec_decode_num_draft_tokens_per_pos_total", position=str(pos))
+            == 2
+        )
+    assert value("vllm:spec_decode_num_reached_tokens_per_pos_total", position="1") == 2
+    assert value("vllm:spec_decode_num_reached_tokens_per_pos_total", position="2") == 0
+    assert (
+        value(
+            "vllm:spec_decode_adaptive_predicted_accepted_tokens_total",
+            source="estimator",
+        )
+        == 21.0
+    )
+    assert (
+        value(
+            "vllm:spec_decode_confidence_bucket_labeled_total",
+            source="estimator",
+            bucket="0.9",
+        )
+        == 27.0
+    )
+
+
+def test_confidence_stats_survive_engine_core_serialization():
+    """Confidence stats ride SchedulerStats from the engine core process."""
+    spec_stats = SpecDecodingStats.new(num_spec_tokens=2)
+    spec_stats.confidence_stats = _confidence_stats(2)
+    outputs = EngineCoreOutputs(
+        scheduler_stats=SchedulerStats(spec_decoding_stats=spec_stats)
+    )
+
+    decoded = MsgpackDecoder(EngineCoreOutputs).decode(MsgpackEncoder().encode(outputs))
+
+    assert decoded.scheduler_stats is not None
+    decoded_spec = decoded.scheduler_stats.spec_decoding_stats
+    assert decoded_spec is not None
+    assert decoded_spec.confidence_stats == spec_stats.confidence_stats
 
 
 def test_adaptive_verified_budget_logging():

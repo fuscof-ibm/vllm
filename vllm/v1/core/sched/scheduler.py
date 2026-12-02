@@ -2742,6 +2742,11 @@ class Scheduler(SchedulerInterface):
                     )
             finished_req_ids.clear()
 
+        if self.log_stats and model_runner_output.confidence_stats is not None:
+            if spec_decoding_stats is None:
+                spec_decoding_stats = SpecDecodingStats.new(self.num_spec_tokens)
+            spec_decoding_stats.confidence_stats = model_runner_output.confidence_stats
+
         if (
             stats := self.make_stats(
                 spec_decoding_stats,

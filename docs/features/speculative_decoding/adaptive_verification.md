@@ -65,3 +65,57 @@ Step costs are profiled against a synthetic KV context, 8192 tokens by default. 
 ```bash
 export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=131072
 ```
+
+## Monitoring
+
+Adaptive verification is only as good as the per-draft confidences it ranks drafts by, whether they come from the online acceptance estimator, a DSpark confidence head, or suffix decoding's acceptance statistics. vLLM grades those confidences against the target model's verdicts and exports the result at `/metrics`.
+
+A draft is *reached* when it was verified and every earlier draft of its request was accepted. Only reached drafts say anything about a confidence, which predicts acceptance given that the earlier drafts were accepted. Drafts after the first rejection are verified but not reached, and trimmed drafts are not verified at all. At every position, `drafted >= verified >= reached >= accepted`.
+
+All speculative decoding methods export, per draft position:
+
+| Counter | Description |
+| --- | --- |
+| `vllm:spec_decode_num_draft_tokens_per_pos_total` | Draft tokens proposed. |
+| `vllm:spec_decode_num_reached_tokens_per_pos_total` | Reached draft tokens. `num_accepted_tokens_per_pos / num_reached_tokens_per_pos` is the conditional acceptance rate. |
+
+With adaptive verification enabled, these counters carry a `source` label (`estimator`, `confidence_head` or `suffix`) and, unless noted, a `position` label. They sum over *labeled* drafts: reached drafts, excluding suffix decoding's filler drafts. They are updated every 100 engine steps.
+
+| Counter | Description |
+| --- | --- |
+| `vllm:spec_decode_confidence_labeled_total` | Labeled draft tokens. |
+| `vllm:spec_decode_confidence_predicted_total` | Sum of confidences `c`. |
+| `vllm:spec_decode_confidence_accepted_total` | Accepted labeled draft tokens. |
+| `vllm:spec_decode_confidence_variance_total` | Sum of `c(1 - c)`, the variance of the accepted count if the confidences are calibrated. |
+| `vllm:spec_decode_confidence_log_loss_total` | Sum of the Bernoulli log-loss of `c`. |
+| `vllm:spec_decode_confidence_bucket_labeled_total` | Labeled draft tokens per confidence bucket (`bucket` is the lower edge, in steps of 0.1); no `position` label. |
+| `vllm:spec_decode_confidence_bucket_accepted_total` | Accepted labeled draft tokens per confidence bucket; no `position` label. |
+| `vllm:spec_decode_adaptive_predicted_accepted_tokens_total` | Accepted draft tokens adaptive verification expected: the sum of survival probabilities over verified drafts; no `position` label. |
+
+Useful queries over a window `$w`:
+
+```promql
+# Calibration: 1 is ideal, below 1 means the confidences are overconfident.
+rate(vllm:spec_decode_confidence_accepted_total[$w])
+  / rate(vllm:spec_decode_confidence_predicted_total[$w])
+
+# Calibration z-score: |z| well above 2 for a sustained period is real miscalibration.
+(increase(vllm:spec_decode_confidence_accepted_total[$w])
+  - increase(vllm:spec_decode_confidence_predicted_total[$w]))
+  / sqrt(increase(vllm:spec_decode_confidence_variance_total[$w]))
+
+# Coverage: the fraction of drafts that produced a label. A position near 0 no
+# longer gives a learned confidence source any feedback.
+sum by (position) (rate(vllm:spec_decode_confidence_labeled_total[$w]))
+  / sum by (position) (rate(vllm:spec_decode_num_draft_tokens_per_pos_total[$w]))
+
+# Reliability curve: the observed acceptance rate per confidence bucket.
+rate(vllm:spec_decode_confidence_bucket_accepted_total[$w])
+  / rate(vllm:spec_decode_confidence_bucket_labeled_total[$w])
+
+# Decision calibration: expected vs. actual accepted draft tokens.
+sum(rate(vllm:spec_decode_adaptive_predicted_accepted_tokens_total[$w]))
+  / sum(rate(vllm:spec_decode_num_accepted_tokens_total[$w]))
+```
+
+To check whether a confidence source beats a constant predictor, compare the mean log-loss, `log_loss_total / labeled_total`, with the binary entropy of the acceptance rate `accepted_total / labeled_total`.
