@@ -242,12 +242,17 @@ async def fetch_spec_decode_metrics(
                     if not metric_name.endswith("_total"):
                         continue
                     found_spec_decode = True
+                    # Match exact names: other counters, such as the
+                    # per-position draft tokens, share these as substrings.
                     with contextlib.suppress(ValueError):
-                        if "num_drafts" in metric_name:
+                        if metric_name == "vllm:spec_decode_num_drafts_total":
                             num_drafts += int(float(parts[-1]))
-                        elif "num_draft_tokens" in metric_name:
+                        elif metric_name == "vllm:spec_decode_num_draft_tokens_total":
                             num_draft_tokens += int(float(parts[-1]))
-                        elif "num_accepted_tokens_per_pos" in metric_name:
+                        elif (
+                            metric_name
+                            == "vllm:spec_decode_num_accepted_tokens_per_pos_total"
+                        ):
                             pos_label = 'position="'
                             if pos_label in line:
                                 start = line.index(pos_label) + len(pos_label)
@@ -257,9 +262,13 @@ async def fetch_spec_decode_metrics(
                                 accepted_per_pos[pos] = (
                                     accepted_per_pos.get(pos, 0) + val
                                 )
-                        elif "num_accepted_tokens" in metric_name:
+                        elif (
+                            metric_name == "vllm:spec_decode_num_accepted_tokens_total"
+                        ):
                             num_accepted_tokens += int(float(parts[-1]))
-                        elif "num_verified_tokens_total" in metric_name:
+                        elif (
+                            metric_name == "vllm:spec_decode_num_verified_tokens_total"
+                        ):
                             num_verified_tokens += int(float(parts[-1]))
 
             if not found_spec_decode:
