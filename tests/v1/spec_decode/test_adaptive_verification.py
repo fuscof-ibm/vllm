@@ -566,10 +566,9 @@ def reference_confidence_grades(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("use_valid_counts", [False, True])
-def test_confidence_grades_match_labeling_rule(monkeypatch, use_valid_counts):
+def test_confidence_grades_match_labeling_rule(use_valid_counts):
     """Confidence grading counts exactly the accepted drafts and the first
     rejection among verified (and, for padded drafters, real) drafts."""
-    monkeypatch.setattr(adaptive_module, "_GRADE_SNAPSHOT_INTERVAL", 2)
     num_reqs, num_steps, max_num_reqs = 300, 4, 512
     gen = torch.Generator(device="cuda").manual_seed(0)
     req_states = SimpleNamespace(
@@ -606,13 +605,23 @@ def test_confidence_grades_match_labeling_rule(monkeypatch, use_valid_counts):
             generator=gen,
         )
 
-    # Grade twice so the snapshot covers two accumulated steps.
-    for _ in range(2):
+    def grade() -> None:
         manager.grade_confidences(idx_mapping, num_sampled, num_rejected, num_valid)
-    torch.accelerator.synchronize()
-    stats = manager.take_confidence_stats("estimator")
-    assert stats is not None and stats.source == "estimator"
-    assert manager.take_confidence_stats("estimator") is None
+
+    def take():
+        torch.accelerator.synchronize()
+        stats = manager.take_confidence_stats("estimator")
+        assert stats is not None and stats.source == "estimator"
+        assert manager.take_confidence_stats("estimator") is None
+        return stats
+
+    # The first step is snapshotted at once; the second, graded while that
+    # snapshot is untaken, rides along with the third. No step is lost.
+    grade()
+    grade()
+    first = take()
+    grade()
+    second = take()
 
     confidences = manager._confidence_probs[idx_mapping].cpu().double().numpy()
     verified = num_verified.cpu().numpy()
@@ -622,9 +631,11 @@ def test_confidence_grades_match_labeling_rule(monkeypatch, use_valid_counts):
         confidences,
         num_accepted.cpu().numpy(),
         verified,
-        len(stats.bucket_labeled),
+        len(first.bucket_labeled),
     )
-    for name, values in expected.items():
-        actual = getattr(stats, name)
-        actual = np.atleast_1d(actual)
-        np.testing.assert_allclose(actual, 2 * values, rtol=1e-4, err_msg=name)
+    for stats, num_steps_graded in ((first, 1), (second, 2)):
+        for name, values in expected.items():
+            actual = np.atleast_1d(getattr(stats, name))
+            np.testing.assert_allclose(
+                actual, num_steps_graded * values, rtol=1e-4, err_msg=name
+            )

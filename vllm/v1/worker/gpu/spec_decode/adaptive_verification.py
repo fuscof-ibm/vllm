@@ -172,8 +172,6 @@ _GRADE_COLUMNS = (
     "predicted_accepted_tokens",
 )
 _GRADE_NUM_SCALARS = len(_GRADE_COLUMNS)
-# Steps between snapshots of the grading statistics to the host.
-_GRADE_SNAPSHOT_INTERVAL = 100
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -411,7 +409,7 @@ class AdaptiveVerificationManager:
             slot.np.fill(1.0)
 
         # Confidences graded against the target's verdicts, accumulated on the
-        # GPU and snapshotted to the host every _GRADE_SNAPSHOT_INTERVAL steps.
+        # GPU and snapshotted to the host without blocking.
         grade_shape = (
             self.num_speculative_steps,
             _GRADE_NUM_SCALARS + 2 * NUM_CONFIDENCE_BUCKETS,
@@ -422,7 +420,6 @@ class AdaptiveVerificationManager:
         )
         self._grade_event = torch.Event(device=device)
         self._grade_snapshot_pending = False
-        self._grade_steps = 0
 
     def warmup_budget_kernel(self) -> None:
         """JIT the draft-budget kernel so the first binding step doesn't compile."""
@@ -462,13 +459,10 @@ class AdaptiveVerificationManager:
             BUCKETS_PO2=triton.next_power_of_2(NUM_CONFIDENCE_BUCKETS),
             BLOCK_REQS=128,
         )
-        self._grade_steps += 1
-        if self._grade_steps < _GRADE_SNAPSHOT_INTERVAL:
-            return
-        # Keep accumulating until the host has consumed the previous snapshot.
+        # Snapshot every step, so nothing is left behind when serving goes idle.
+        # Until the host has taken the previous snapshot, keep accumulating.
         if self._grade_snapshot_pending:
             return
-        self._grade_steps = 0
         self._grade_stats_cpu.copy_(self._grade_stats, non_blocking=True)
         self._grade_stats.zero_()
         self._grade_event.record()
@@ -499,7 +493,6 @@ class AdaptiveVerificationManager:
     def reset_confidence_stats(self) -> None:
         """Drop grading statistics, e.g. those of warmup steps."""
         self._grade_stats.zero_()
-        self._grade_steps = 0
         self._grade_snapshot_pending = False
 
     def add_request(self, req_idx: int) -> None:

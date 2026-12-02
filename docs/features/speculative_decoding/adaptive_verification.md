@@ -79,7 +79,7 @@ All speculative decoding methods export, per draft position:
 | `vllm:spec_decode_num_draft_tokens_per_pos_total` | Draft tokens proposed. |
 | `vllm:spec_decode_num_reached_tokens_per_pos_total` | Reached draft tokens. `num_accepted_tokens_per_pos / num_reached_tokens_per_pos` is the conditional acceptance rate. |
 
-With adaptive verification enabled, these counters carry a `source` label (`estimator`, `confidence_head` or `suffix`) and, unless noted, a `position` label. They sum over *labeled* drafts: reached drafts, excluding suffix decoding's filler drafts. They are updated every 100 engine steps.
+With adaptive verification enabled, these counters carry a `source` label (`estimator`, `confidence_head` or `suffix`) and, unless noted, a `position` label. They sum over *labeled* drafts: reached drafts, excluding suffix decoding's filler drafts. They trail the other counters by an engine step or two.
 
 | Counter | Description |
 | --- | --- |
