@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import dataclasses
+from collections import deque
 from collections.abc import Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -49,11 +51,21 @@ class StepTimingEvents:
     drafter_end: torch.Event = field(default_factory=_timing_event)
 
 
+# Online forward timings still on the device; sampling pauses while full.
+_MAX_PENDING_ONLINE_TIMINGS = 8
+# Forward start and end events, and the batch they time.
+_OnlineTiming = tuple[torch.Event, torch.Event, StepTimingSample]
+
+
 class StepTimingCollector:
     """Times the steps run inside `collect`; record calls no-op outside it.
 
     Every step gets its own events, so the steps queue back-to-back and the
     block resolves them all behind one sync on the way out.
+
+    With `enable_online`, it also times the forward of one in `every` real
+    full-cudagraph decode steps, resolved later by `poll_online` without
+    syncing.
     """
 
     def __init__(self):
@@ -61,6 +73,14 @@ class StepTimingCollector:
         self._step: StepTimingEvents | None = None
         self._batch = (False, 0, 0, 0)
         self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int, int]]] = []
+        self._online_every = 0
+        self._online_countdown = 0
+        self._online_step: _OnlineTiming | None = None
+        self._online_pending: deque[_OnlineTiming] = deque()
+        self._online_free: list[tuple[torch.Event, torch.Event]] = []
+
+    def enable_online(self, every: int) -> None:
+        self._online_every = self._online_countdown = every
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -97,23 +117,69 @@ class StepTimingCollector:
             ) in timed
         )
 
-    def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
+    def record_batch(
+        self, input_batch: "InputBatch", full_cudagraph: bool, dummy_run: bool
+    ) -> None:
         """Costs from different execution modes must not share a cost curve."""
-        if not self._collecting:
+        if self._collecting:
+            self._batch = (
+                full_cudagraph,
+                input_batch.num_tokens,
+                input_batch.num_reqs,
+                _num_kv_tokens(input_batch),
+            )
+        elif (
+            self._online_every
+            and not dummy_run
+            and full_cudagraph
+            and not input_batch.has_prefill
+        ):
+            self._maybe_sample_online(input_batch)
+
+    def _maybe_sample_online(self, input_batch: "InputBatch") -> None:
+        self._online_countdown -= 1
+        if self._online_countdown > 0:
             return
-        num_reqs = input_batch.num_reqs
-        num_kv_tokens = int(input_batch.num_computed_tokens_np[:num_reqs].sum())
-        self._batch = (
-            full_cudagraph,
-            input_batch.num_tokens,
-            num_reqs,
-            num_kv_tokens + input_batch.num_tokens,
+        if len(self._online_pending) >= _MAX_PENDING_ONLINE_TIMINGS:
+            return
+        self._online_countdown = self._online_every
+        start, end = (
+            self._online_free.pop()
+            if self._online_free
+            else (_timing_event(), _timing_event())
         )
+        # Keyed by the executed graph size: one cost per cudagraph bucket.
+        sample = StepTimingSample(
+            0.0,
+            0.0,
+            input_batch.num_tokens_after_padding,
+            input_batch.num_reqs,
+            True,
+            _num_kv_tokens(input_batch),
+        )
+        self._online_step = (start, end, sample)
+
+    def poll_online(self) -> list[StepTimingSample]:
+        """Online samples whose forward has finished, oldest first."""
+        done = []
+        while self._online_pending and self._online_pending[0][1].query():
+            start, end, sample = self._online_pending.popleft()
+            done.append(dataclasses.replace(sample, forward_ms=start.elapsed_time(end)))
+            self._online_free.append((start, end))
+        return done
 
     def forward_start(self) -> None:
         if self._collecting:
             self._step = StepTimingEvents()
             self._step.forward_start.record()
+        elif self._online_step is not None:
+            self._online_step[0].record()
+
+    def online_forward_end(self) -> None:
+        if self._online_step is not None:
+            self._online_step[1].record()
+            self._online_pending.append(self._online_step)
+            self._online_step = None
 
     def forward_end(self) -> None:
         if self._step is not None:
@@ -129,6 +195,11 @@ class StepTimingCollector:
             self._step.drafter_end.record()
             self._timed.append((self._step, self._batch))
             self._step = None
+
+
+def _num_kv_tokens(input_batch: "InputBatch") -> int:
+    computed = input_batch.num_computed_tokens_np[: input_batch.num_reqs]
+    return int(computed.sum()) + input_batch.num_tokens
 
 
 class AsyncOutput(AsyncModelRunnerOutput):

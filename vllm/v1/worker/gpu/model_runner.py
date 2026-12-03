@@ -1260,6 +1260,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ):
                 self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
+        if every := self.adaptive_verification.online_cost_sample_every:
+            self.step_timing.enable_online(every)
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
@@ -1452,6 +1454,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_drafts_iter, dtype=np.int32, count=num_reqs
             )
             if self.adaptive_verification is not None:
+                self.adaptive_verification.observe_step_costs(
+                    self.step_timing.poll_online()
+                )
                 num_toks = self.adaptive_verification.get_num_tokens(
                     num_tokens_per_req, draft_tokens
                 )
@@ -2166,7 +2171,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.step_timing.record_batch(
-            input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+            input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL, dummy_run
         )
         self.step_timing.forward_start()
 
@@ -2221,6 +2226,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        self.step_timing.online_forward_end()
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:

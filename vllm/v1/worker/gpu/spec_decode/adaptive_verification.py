@@ -30,6 +30,12 @@ _PROFILE_REPLAYS = 5
 # Profile each size at the configured context and at this fraction of it, so
 # the fit can separate the KV-read cost from the rest of the forward.
 _PROFILE_SHORT_CONTEXT_FRACTION = 8
+# Online cost refinement: time one in this many eligible decode steps,
+_ONLINE_SAMPLE_EVERY = 4
+# rebuild the cost tables every this many observations,
+_ONLINE_REFRESH_EVERY = 16
+# and log the fit every this many.
+_ONLINE_LOG_EVERY = 2000
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -362,6 +368,146 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+class OnlineVerifyCost:
+    """Refines the startup verify cost model from timings of real steps.
+
+    The startup model prices a forward of `size` graph tokens reading
+    `num_kv_tokens` of KV as `verify_ms[size] + kv_ms * num_kv_tokens`. Each
+    observed forward adds its residual against that model to a ridge
+    regression with one offset per cudagraph size and a shared KV-cost
+    correction. Statistics decay by `forget` per observation, so the fit
+    tracks drift. Offsets start at zero: sizes never observed keep their
+    startup cost.
+
+    Args:
+        sizes: Profiled graph sizes; the verify table is a step function over
+            them.
+        verify_ms: The startup verify cost table, indexed by token count.
+        kv_ms: The startup verify cost per KV token.
+        cudagraph_limit: Largest full-cudagraph size; larger ones are not
+            refined.
+        forget: Per-observation decay of the statistics.
+        prior_count: Observations worth of confidence in the startup offsets.
+        kv_prior_rel_std: Prior standard deviation of the KV-cost correction,
+            relative to `kv_ms`.
+        seed: Seed for sampled (Thompson) tables.
+
+    """
+
+    def __init__(
+        self,
+        sizes: list[int],
+        verify_ms: np.ndarray,
+        kv_ms: float,
+        cudagraph_limit: int,
+        forget: float = 0.999,
+        prior_count: float = 1.0,
+        kv_prior_rel_std: float = 0.5,
+        seed: int = 0,
+    ):
+        self.sizes = np.asarray(sorted(sizes), dtype=np.int64)
+        self._index = {
+            int(size): i for i, size in enumerate(self.sizes) if size <= cudagraph_limit
+        }
+        self._base_verify_ms = verify_ms.copy()
+        self._base_kv_ms = kv_ms
+        entries = np.arange(len(verify_ms))
+        size_idx = np.searchsorted(self.sizes, entries, side="left")
+        # Each table entry is priced by the next profiled size up.
+        self._entry_size_idx = np.where(
+            (entries <= cudagraph_limit) & (size_idx < len(self.sizes)), size_idx, -1
+        )
+        self._forget = forget
+        self._prior_count = prior_count
+        self._kv_prior_std = kv_prior_rel_std * max(kv_ms, 1e-9)
+        self._rng = np.random.default_rng(seed)
+        n = len(self.sizes)
+        # Per-size decayed sums: weight, kv, kv^2, residual, kv * residual.
+        self._w = np.zeros(n)
+        self._kv = np.zeros(n)
+        self._kv2 = np.zeros(n)
+        self._r = np.zeros(n)
+        self._kvr = np.zeros(n)
+        self._offsets = np.zeros(n)
+        self._kv_delta = 0.0
+        self.noise_var = 0.1**2
+        self.num_observations = 0
+        # Decayed mean |error| of the startup model and of the fit, in ms.
+        self.startup_abs_err = 0.0
+        self.fit_abs_err = 0.0
+
+    def observe(self, size: int, num_kv_tokens: int, forward_ms: float) -> bool:
+        """Adds one forward timing; returns whether its size is refined."""
+        i = self._index.get(size)
+        if i is None:
+            return False
+        residual = (
+            forward_ms - self._base_verify_ms[size] - self._base_kv_ms * num_kv_tokens
+        )
+        error = residual - self._offsets[i] - self._kv_delta * num_kv_tokens
+        rate = 0.01
+        self.noise_var += rate * (error * error - self.noise_var)
+        self.startup_abs_err += rate * (abs(residual) - self.startup_abs_err)
+        self.fit_abs_err += rate * (abs(error) - self.fit_abs_err)
+        for stat in (self._w, self._kv, self._kv2, self._r, self._kvr):
+            stat *= self._forget
+        self._w[i] += 1.0
+        self._kv[i] += num_kv_tokens
+        self._kv2[i] += float(num_kv_tokens) ** 2
+        self._r[i] += residual
+        self._kvr[i] += num_kv_tokens * residual
+        self.num_observations += 1
+        return True
+
+    def solve(self) -> None:
+        """Refits the offsets and KV-cost correction from the statistics."""
+        # Long-unvisited sizes decay to weights too small to divide by.
+        seen = self._w > 1e-6
+        w, kv, r = self._w[seen], self._kv[seen], self._r[seen]
+        # KV correction from within-size variation; the offsets absorb the rest.
+        kv_var = float(np.sum(self._kv2[seen] - kv * kv / w))
+        kv_cov = float(np.sum(self._kvr[seen] - kv * r / w))
+        ridge = self.noise_var / self._kv_prior_std**2
+        self._kv_delta = kv_cov / (kv_var + ridge)
+        self._kv_delta = max(self._kv_delta, -self._base_kv_ms)
+        self._offsets = (self._r - self._kv_delta * self._kv) / (
+            self._w + self._prior_count
+        )
+
+    def tables(self, sample: bool) -> tuple[np.ndarray, float]:
+        """Verify cost table and cost per KV token from the current fit.
+
+        Args:
+            sample: Draw the offsets from their posterior instead of using its
+                mean, so sizes the fit is unsure about are sometimes tried.
+
+        """
+        offsets = self._offsets
+        if sample:
+            std = np.sqrt(self.noise_var / (self._w + self._prior_count))
+            offsets = offsets + self._rng.normal(0.0, std)
+        verify_ms = self._base_verify_ms.copy()
+        refined = self._entry_size_idx >= 0
+        verify_ms[refined] += offsets[self._entry_size_idx[refined]]
+        np.maximum(verify_ms, 1e-6, out=verify_ms)
+        return verify_ms, self._base_kv_ms + self._kv_delta
+
+    def summary(self, top: int = 6) -> str:
+        busiest = np.argsort(self._w)[::-1][:top]
+        offsets = ", ".join(
+            f"{self.sizes[i]}: {self._offsets[i]:+.3f} ms (n={self._w[i]:.0f})"
+            for i in busiest
+            if self._w[i] > 0
+        )
+        return (
+            f"{self.num_observations} steps, noise {self.noise_var**0.5:.3f} ms, "
+            f"mean |err| startup {self.startup_abs_err:.3f} -> fit "
+            f"{self.fit_abs_err:.3f} ms, KV cost {self._base_kv_ms * 1e6:.2f} -> "
+            f"{(self._base_kv_ms + self._kv_delta) * 1e6:.2f} us/1k tokens, "
+            f"offsets {{{offsets}}}"
+        )
+
+
 class AdmittedDraftCounts:
     """Per-request admitted draft counts, in flight to the host."""
 
@@ -399,6 +545,8 @@ class AdaptiveVerificationManager:
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Verify cost per KV token read, on top of the verify cost table.
         self.kv_cost_ms_per_token = 0.0
+        self._online_mode = envs.VLLM_ADAPTIVE_VERIFICATION_ONLINE_COST
+        self._online_cost: OnlineVerifyCost | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
@@ -624,6 +772,45 @@ class AdaptiveVerificationManager:
             self.cost_tables,
             kv_cost_ms_per_token,
         )
+        if self._online_mode != "off":
+            self._online_cost = OnlineVerifyCost(
+                [size for size, _ in verify_curve],
+                self.cost_tables[1],
+                kv_cost_ms_per_token,
+                self._cudagraph_limit,
+            )
+            logger.info(
+                "Adaptive verification refines its verify costs online (%s).",
+                self._online_mode,
+            )
+
+    @property
+    def online_cost_sample_every(self) -> int:
+        """Sample one in this many decode steps, or 0 to not sample."""
+        return _ONLINE_SAMPLE_EVERY if self._online_cost is not None else 0
+
+    def observe_step_costs(self, samples: list[StepTimingSample]) -> None:
+        """Fold real forward timings into the online cost fit."""
+        online = self._online_cost
+        if online is None or not samples:
+            return
+        for s in samples:
+            if not online.observe(s.num_target_tokens, s.num_kv_tokens, s.forward_ms):
+                continue
+            n = online.num_observations
+            if n % _ONLINE_REFRESH_EVERY == 0:
+                online.solve()
+                assert self.cost_tables is not None
+                verify_ms, self.kv_cost_ms_per_token = online.tables(
+                    sample=self._online_mode == "thompson"
+                )
+                self.cost_tables = (self.cost_tables[0], verify_ms)
+            if n % _ONLINE_LOG_EVERY == 0:
+                logger.info(
+                    "Adaptive verification online cost (%s): %s",
+                    self._online_mode,
+                    online.summary(),
+                )
 
     def record_confidences(
         self, confidence_probs: torch.Tensor, input_batch: "InputBatch"

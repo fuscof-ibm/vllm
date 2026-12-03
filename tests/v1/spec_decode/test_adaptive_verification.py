@@ -15,10 +15,11 @@ import torch.multiprocessing as mp
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
-from vllm.v1.worker.gpu.async_utils import StepTimingSample
+from vllm.v1.worker.gpu.async_utils import StepTimingCollector, StepTimingSample
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
+    OnlineVerifyCost,
     assign_draft_token_budget,
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
@@ -420,6 +421,86 @@ def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():
     manager.kv_cost_ms_per_token = 2.5
     manager.get_num_tokens(scheduled, drafts)
     assert manager._batch_budget[2] == 4
+
+
+def make_online_cost(**kwargs) -> OnlineVerifyCost:
+    # Graph sizes 8, 16, 32 are captured; 64 runs past the capture limit.
+    verify_ms = np.array([1.0] * 9 + [2.0] * 8 + [3.0] * 16 + [5.0] * 32)
+    return OnlineVerifyCost([8, 16, 32, 64], verify_ms, 1e-4, 32, **kwargs)
+
+
+def test_online_cost_learns_real_step_costs_and_keeps_unseen_sizes():
+    # Dummy-run profiling misprices real steps; timings of real forwards
+    # must correct the sizes they ran at, and only those.
+    rng = np.random.default_rng(0)
+    true_offsets = {8: 0.4, 16: -0.3}
+    true_kv_ms = 1.5e-4
+    online = make_online_cost()
+    for _ in range(2000):
+        size = int(rng.choice([8, 16]))
+        kv = int(rng.integers(1000, 20000))
+        base = 1.0 if size == 8 else 2.0
+        ms = base + true_offsets[size] + true_kv_ms * kv + rng.normal(0, 0.05)
+        assert online.observe(size, kv, ms)
+    assert not online.observe(64, 1000, 9.0)
+    online.solve()
+
+    verify_ms, kv_ms = online.tables(sample=False)
+    assert kv_ms == pytest.approx(true_kv_ms, rel=0.05)
+    assert verify_ms[1:9] == pytest.approx(1.4, abs=0.03)
+    assert verify_ms[9:17] == pytest.approx(1.7, abs=0.03)
+    # Never observed, or past the capture limit: the startup cost stands.
+    assert verify_ms[17:33] == pytest.approx(3.0)
+    assert verify_ms[33:] == pytest.approx(5.0)
+
+
+def test_online_cost_follows_a_shift_in_step_cost():
+    # Step costs drift with the workload (e.g. power capping): older timings
+    # must fade so the fit follows the current cost.
+    online = make_online_cost(forget=0.99)
+    for ms in [1.5] * 500 + [1.1] * 500:
+        online.observe(8, 0, ms)
+    online.solve()
+    verify_ms, _ = online.tables(sample=False)
+    assert verify_ms[8] == pytest.approx(1.1, abs=0.01)
+
+
+@pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="needs an accelerator device"
+)
+def test_online_timing_samples_only_real_full_graph_decode_steps():
+    # Only real full-cudagraph decode steps match the startup model; dummy
+    # runs, prefills and piecewise steps must not feed the online fit.
+    accelerator = torch.accelerator.current_accelerator()
+    assert accelerator is not None
+    x = torch.ones(256, 256, device=accelerator.type)
+    collector = StepTimingCollector()
+    collector.enable_online(1)
+
+    def step(num_tokens, full=True, dummy=False, prefill=False):
+        batch = SimpleNamespace(
+            num_reqs=2,
+            num_tokens=num_tokens,
+            num_tokens_after_padding=16,
+            num_computed_tokens_np=np.array([100, 200]),
+            has_prefill=prefill,
+        )
+        collector.record_batch(batch, full, dummy)  # type: ignore[arg-type]
+        collector.forward_start()
+        x @ x
+        collector.online_forward_end()
+
+    step(10)
+    step(11, dummy=True)
+    step(12, prefill=True)
+    step(13, full=False)
+    step(14)
+    torch.accelerator.synchronize()
+    samples = collector.poll_online()
+
+    assert [s.num_kv_tokens for s in samples] == [310, 314]
+    assert all(s.num_target_tokens == 16 and s.forward_ms > 0 for s in samples)
+    assert collector.poll_online() == []
 
 
 def test_compact_batch_preserves_totals_and_bounds():
